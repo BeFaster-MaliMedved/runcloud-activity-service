@@ -14,6 +14,8 @@ dependencies = [
     "psycopg[binary]~=3.3.10",
     "pyjwt[crypto]~=2.15.1",
     "httpx~=0.29.0",
+    "confluent-kafka~=2.16.2",
+    "cryptography~=51.0.1",
 ]
 
 [dependency-groups]
@@ -41,4 +43,5 @@ pythonpath = ["."]
 addopts = "-ra"
 markers = [
     "integration: requires a PostgreSQL database (set TEST_DATABASE_URL)",
+    "garmin_live: calls the REAL Garmin Personal API (opt-in: RUNCLOUD_GARMIN_LIVE_TESTS=1 and GARMIN_PERSONAL_API_KEY)",
 ]

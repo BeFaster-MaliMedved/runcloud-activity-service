@@ -31,3 +31,10 @@ class AuthenticatedIdentity(BaseModel):
     tenant_id: str
     object_id: str
     scopes: list[str]
+
+
+AUTH_ERRORS: dict[int | str, dict[str, Any]] = {
+    401: {"model": ErrorResponse, "description": "Missing or invalid access token"},
+    403: {"model": ErrorResponse, "description": "Access token lacks the required scope"},
+    503: {"model": ErrorResponse, "description": "Identity provider temporarily unavailable"},
+}

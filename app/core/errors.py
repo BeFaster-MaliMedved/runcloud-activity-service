@@ -24,8 +24,30 @@ ERROR_CODES: dict[int, str] = {
     422: "validation_error",
     429: "rate_limited",
     500: "internal_error",
+    502: "bad_gateway",
     503: "service_unavailable",
 }
+
+
+class ServiceError(Exception):
+    """Raised by the service layer; rendered as the standard JSON error.
+
+    `code` overrides the generic code for the status (e.g. "garmin_invalid_credentials").
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+        self.code = code
+        self.headers = headers
 
 
 def error_response(
@@ -35,9 +57,10 @@ def error_response(
     *,
     details: Any = None,
     headers: dict[str, str] | None = None,
+    code: str | None = None,
 ) -> JSONResponse:
     error: dict[str, Any] = {
-        "code": ERROR_CODES.get(status_code, "http_error"),
+        "code": code or ERROR_CODES.get(status_code, "http_error"),
         "message": message,
         "request_id": getattr(request.state, "request_id", None),
     }
@@ -50,6 +73,11 @@ async def _http_exception_handler(request: Request, exc: Exception) -> JSONRespo
     assert isinstance(exc, StarletteHTTPException)
     message = exc.detail if isinstance(exc.detail, str) else HTTPStatus(exc.status_code).phrase
     return error_response(request, exc.status_code, message, headers=exc.headers)
+
+
+async def _service_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, ServiceError)
+    return error_response(request, exc.status_code, exc.message, headers=exc.headers, code=exc.code)
 
 
 async def _validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -66,5 +94,6 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
+    app.add_exception_handler(ServiceError, _service_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)

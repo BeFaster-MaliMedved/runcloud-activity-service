@@ -8,6 +8,8 @@ VALID_AUTH = {
     "AUTH_TENANT_ID": "11111111-2222-3333-4444-555555555555",
     "AUTH_OIDC_METADATA_URL": "https://example.ciamlogin.com/t/v2.0/.well-known/openid-configuration",
     "AUTH_AUDIENCE": "66666666-7777-8888-9999-000000000000",
+    "CREDENTIALS_ENCRYPTION_KEYS": "DSLkTWbmpzQu6ZQm2Xt1c7JqUe6pZoS5dnK0pbXyGmE=",
+    "INTERNAL_SERVICE_TOKEN": "test-internal-token-0123456789abcdef",
 }
 VALID_URL = "postgresql+psycopg://activity_app:secret@db:5432/activity_db"
 

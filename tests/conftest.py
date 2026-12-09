@@ -12,6 +12,10 @@ from runcloud_auth.testing import TestIdentityProvider
 # Port 1 on localhost is closed: connections fail immediately, simulating a database outage.
 UNREACHABLE_DATABASE_URL = "postgresql+psycopg://activity_app:unused@127.0.0.1:1/activity_db"
 
+# Test-only values (not secrets).
+TEST_ENCRYPTION_KEY = "DSLkTWbmpzQu6ZQm2Xt1c7JqUe6pZoS5dnK0pbXyGmE="
+TEST_INTERNAL_TOKEN = "test-internal-token-0123456789abcdef"
+
 SettingsFactory = Callable[..., Settings]
 
 
@@ -31,6 +35,9 @@ def make_settings(idp: TestIdentityProvider) -> SettingsFactory:
             "auth_tenant_id": idp.tenant_id,
             "auth_oidc_metadata_url": idp.metadata_url,
             "auth_audience": idp.audience,
+            "credentials_encryption_keys": TEST_ENCRYPTION_KEY,
+            "internal_service_token": TEST_INTERNAL_TOKEN,
+            "manual_sync_min_interval_seconds": 0,
         }
         values.update(overrides)
         return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
