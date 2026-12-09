@@ -10,6 +10,7 @@ a partial unique index.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -21,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher, CredentialDecryptionError
 from app.core.errors import ServiceError
-from app.db.models import ACTIVE_JOB_STATUSES, GarminConnection, SyncJob
+from app.db.models import ACTIVE_JOB_STATUSES, GarminConnection, RunningActivity, SyncJob
 from app.domain.normalization import Skipped, normalize_garmin_activity
 from app.providers.base import ActivityProvider, InvalidCredentials, ProviderError, RateLimited
 from app.services import activities, events
@@ -153,22 +154,34 @@ def queue_scheduled(session: Session, settings: Settings, correlation_id: str) -
 
 
 # ------------------------------------------------------------------------------- worker side
+class JobLost(Exception):
+    """The job no longer belongs to this worker (lease taken over, or cancelled by disconnect)."""
+
+
 def recover_expired(session: Session, settings: Settings) -> int:
-    """Jobs whose worker died mid-run (lease expired) are retried, or failed after max retries."""
+    """Jobs whose worker died mid-run (lease expired) are retried, or failed after max retries.
+
+    Clearing the lease token means the old worker, if it is merely slow rather than dead, can no
+    longer write anything for this job.
+    """
     expired = session.scalars(
         select(SyncJob)
         .where(SyncJob.status == "running", SyncJob.locked_until < utc_now())
         .with_for_update(skip_locked=True)
     ).all()
     for job in expired:
+        job.lease_token = None
         if job.retry_count >= settings.sync_max_retries:
-            _fail(session, job, None, "Interrupted too many times.", "interrupted")
+            connection = (
+                session.get(GarminConnection, job.connection_id) if job.connection_id else None
+            )
+            _write_failure(session, job, connection, "Interrupted too many times.", "interrupted")
         else:
             job.status = "retry_pending"
             job.retry_count += 1
             job.locked_until = None
             job.next_attempt_at = utc_now()
-            job.error_summary = "Interrupted (worker restart); retrying."
+            job.error_summary = "Interrupted (worker restart or timeout); retrying."
             logger.warning("Recovered interrupted sync job %s", job.id)
     session.commit()
     return len(expired)
@@ -190,6 +203,7 @@ def claim_next(session: Session, settings: Settings) -> uuid.UUID | None:
         .where(SyncJob.id == candidate)
         .values(
             status="running",
+            lease_token=uuid.uuid4(),
             locked_until=utc_now() + timedelta(seconds=settings.sync_lease_seconds),
             started_at=utc_now(),
             error_summary=None,
@@ -200,12 +214,33 @@ def claim_next(session: Session, settings: Settings) -> uuid.UUID | None:
     return job_id
 
 
+def _lock_owned(
+    session: Session, settings: Settings, job_id: uuid.UUID, token: uuid.UUID
+) -> SyncJob:
+    """Lock the job row for this transaction if this worker still owns it; extend the lease.
+
+    Every write transaction of a running job starts here, so ownership cannot change while the
+    transaction writes (the row is locked and the lease was just extended).
+    """
+    job = session.scalars(
+        select(SyncJob)
+        .where(SyncJob.id == job_id, SyncJob.lease_token == token, SyncJob.status == "running")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if job is None:
+        raise JobLost(str(job_id))
+    job.locked_until = utc_now() + timedelta(seconds=settings.sync_lease_seconds)
+    return job
+
+
 @dataclass
 class _Counts:
     fetched: int = 0
     imported: int = 0
     updated: int = 0
     skipped: int = 0
+    deleted: int = 0
 
 
 def run_job(
@@ -215,62 +250,99 @@ def run_job(
     providers: dict[str, ActivityProvider],
     cipher: CredentialCipher,
 ) -> str:
-    """Execute a claimed job to completion, retry scheduling or failure. Returns final status."""
-    job = session.get_one(SyncJob, job_id)
-    if job.status != "running":
+    """Execute a claimed job to completion, retry scheduling or failure. Returns final status
+    ("lost" if another worker took the job over or it was cancelled meanwhile)."""
+    job = session.get_one(SyncJob, job_id, populate_existing=True)
+    if job.status != "running" or job.lease_token is None:
         return job.status
+    token = job.lease_token
+    try:
+        return _run_owned(session, settings, job_id, token, providers, cipher)
+    except JobLost:
+        session.rollback()
+        logger.warning("Sync job %s is no longer owned by this worker; stopped", job_id)
+        return "lost"
+
+
+def _run_owned(session, settings, job_id, token, providers, cipher) -> str:
+    job = _lock_owned(session, settings, job_id, token)
     connection = session.get(GarminConnection, job.connection_id) if job.connection_id else None
     if connection is None:
-        return _fail(session, job, None, "The data source was disconnected.", "disconnected")
+        return _fail(
+            session, settings, job_id, token, "The data source was disconnected.", "disconnected"
+        )
     provider = providers.get(connection.provider)
     if provider is None:
-        return _fail(session, job, connection, "This data source is no longer enabled.", "disabled")
+        return _fail(
+            session, settings, job_id, token, "This data source is no longer enabled.", "disabled"
+        )
     connection.last_sync_attempt_at = utc_now()
+    range_start, range_end = job.range_start, job.range_end
+    encrypted = connection.encrypted_credentials
     session.commit()
     attempt_started = utc_now()
+    renew_every = settings.sync_lease_seconds / 3
+    last_renewal = time.monotonic()
 
+    counts = _Counts()
+    seen: set[str] = set()
     try:
-        credentials = cipher.decrypt(connection.encrypted_credentials)
+        credentials = cipher.decrypt(encrypted)
         running_keys = provider.running_type_keys(credentials)
-        counts = _Counts()
         batch: list = []
-        for raw in provider.fetch_activities(credentials, job.range_start, job.range_end):
+        for raw in provider.fetch_activities(credentials, range_start, range_end):
             counts.fetched += 1
+            external_id = raw.get("activityId")
+            if isinstance(external_id, int | str) and not isinstance(external_id, bool):
+                seen.add(str(external_id).strip()[:64])
             batch.append(raw)
             if len(batch) >= BATCH_SIZE:
-                _store_batch(session, settings, job, provider, running_keys, batch, counts)
+                _store_batch(
+                    session, settings, job_id, token, provider, running_keys, batch, counts
+                )
                 batch = []
-        if batch or counts.fetched == 0:
-            _store_batch(session, settings, job, provider, running_keys, batch, counts)
+                last_renewal = time.monotonic()
+            elif time.monotonic() - last_renewal > renew_every:
+                _lock_owned(session, settings, job_id, token)  # heartbeat during slow fetches
+                session.commit()
+                last_renewal = time.monotonic()
+        _store_batch(session, settings, job_id, token, provider, running_keys, batch, counts)
+    except JobLost:
+        raise
     except InvalidCredentials as exc:
-        connection.status = "reauthorization_required"
-        return _fail(session, job, connection, exc.message, exc.code)
+        return _fail(session, settings, job_id, token, exc.message, exc.code, reauthorize=True)
     except CredentialDecryptionError as exc:
-        connection.status = "reauthorization_required"
-        return _fail(session, job, connection, str(exc), "credentials_unreadable")
+        return _fail(
+            session, settings, job_id, token, str(exc), "credentials_unreadable", reauthorize=True
+        )
     except ProviderError as exc:
         if exc.retryable:
             retry_after = exc.retry_after_seconds if isinstance(exc, RateLimited) else None
             return _retry_or_fail(
-                session, settings, job, connection, exc.message, exc.code, retry_after
+                session, settings, job_id, token, exc.message, exc.code, retry_after
             )
-        return _fail(session, job, connection, exc.message, exc.code)
+        return _fail(session, settings, job_id, token, exc.message, exc.code)
     except Exception:
         session.rollback()
         logger.exception("Unexpected error in sync job %s", job_id)
-        job = session.get_one(SyncJob, job_id)
-        connection = session.get(GarminConnection, job.connection_id) if job.connection_id else None
         return _retry_or_fail(
-            session, settings, job, connection, "Unexpected internal error.", "internal_error", None
+            session, settings, job_id, token, "Unexpected internal error.", "internal_error", None
         )
 
+    # The fetch completed (every page): the source's view of the range is complete.
+    job = _lock_owned(session, settings, job_id, token)
+    counts.deleted = _remove_missing(session, job, provider.source, seen, counts.fetched)
+    job.deleted_count = counts.deleted
     job.status = "completed"
     job.finished_at = utc_now()
     job.locked_until = None
+    job.lease_token = None
     job.error_summary = None
-    connection.status = "connected"
-    connection.last_error = None
-    connection.last_successful_sync_at = attempt_started
+    connection = session.get(GarminConnection, job.connection_id) if job.connection_id else None
+    if connection is not None:
+        connection.status = "connected"
+        connection.last_error = None
+        connection.last_successful_sync_at = attempt_started
     events.add_event(
         session,
         event_type=events.SYNC_COMPLETED,
@@ -281,18 +353,20 @@ def run_job(
     )
     session.commit()
     logger.info(
-        "Sync job %s completed: fetched=%d imported=%d updated=%d skipped=%d",
+        "Sync job %s completed: fetched=%d imported=%d updated=%d skipped=%d deleted=%d",
         job.id,
         job.fetched_count,
         job.imported_count,
         job.updated_count,
         job.skipped_count,
+        job.deleted_count,
     )
     return "completed"
 
 
-def _store_batch(session, settings, job, provider, running_keys, batch, counts) -> None:
+def _store_batch(session, settings, job_id, token, provider, running_keys, batch, counts) -> None:
     """Normalize + upsert one batch with its outbox events and progress, in one transaction."""
+    job = _lock_owned(session, settings, job_id, token)
     today = utc_now().date()
     for raw in batch:
         normalized = normalize_garmin_activity(raw, running_keys, today=today)
@@ -312,21 +386,73 @@ def _store_batch(session, settings, job, provider, running_keys, batch, counts) 
     job.imported_count = counts.imported
     job.updated_count = counts.updated
     job.skipped_count = counts.skipped
-    job.locked_until = utc_now() + timedelta(seconds=settings.sync_lease_seconds)  # heartbeat
     session.commit()
 
 
-def _retry_or_fail(session, settings, job, connection, message, code, retry_after) -> str:
+def _remove_missing(
+    session: Session, job: SyncJob, source: str, seen: set[str], fetched: int
+) -> int:
+    """Delete stored activities of this source in the job's range that the source no longer
+    returns (deleted in Garmin, or no longer a run). Caller commits.
+
+    Only called after a complete fetch. Safety guard: if the source returned nothing at all,
+    nothing is deleted (an empty answer is more likely a glitch than every run being deleted).
+    """
+    stored = session.scalars(
+        select(RunningActivity).where(
+            RunningActivity.user_key == job.user_key,
+            RunningActivity.source == source,
+            RunningActivity.external_id.is_not(None),
+            RunningActivity.local_date >= job.range_start,
+            RunningActivity.local_date <= job.range_end,
+        )
+    ).all()
+    missing = [activity for activity in stored if activity.external_id not in seen]
+    if missing and fetched == 0:
+        logger.warning(
+            "Sync job %s: source returned no activities; keeping %d stored ones",
+            job.id,
+            len(missing),
+        )
+        return 0
+    for activity in missing:
+        events.add_event(
+            session,
+            event_type=events.ACTIVITY_DELETED,
+            aggregate_id=str(activity.id),
+            user_key=job.user_key,
+            payload={
+                "activity_id": str(activity.id),
+                "source": activity.source,
+                "external_id": activity.external_id,
+                "reason": "removed_at_source",
+            },
+            correlation_id=job.correlation_id,
+        )
+        session.delete(activity)
+    return len(missing)
+
+
+def _retry_or_fail(session, settings, job_id, token, message, code, retry_after) -> str:
+    session.rollback()
+    job = _lock_owned(session, settings, job_id, token)
     if job.retry_count >= settings.sync_max_retries:
         return _fail(
-            session, job, connection, f"{message} (gave up after {job.retry_count} retries)", code
+            session,
+            settings,
+            job_id,
+            token,
+            f"{message} (gave up after {job.retry_count} retries)",
+            code,
         )
     delay = retry_after or settings.sync_retry_base_seconds * 2**job.retry_count
     job.status = "retry_pending"
     job.retry_count += 1
     job.locked_until = None
+    job.lease_token = None
     job.next_attempt_at = utc_now() + timedelta(seconds=delay)
     job.error_summary = f"{message} Retrying."[:500]
+    connection = session.get(GarminConnection, job.connection_id) if job.connection_id else None
     if connection is not None:
         connection.last_error = message[:500]
     session.commit()
@@ -334,14 +460,27 @@ def _retry_or_fail(session, settings, job, connection, message, code, retry_afte
     return "retry_pending"
 
 
-def _fail(session, job, connection, message, code) -> str:
+def _fail(session, settings, job_id, token, message, code, *, reauthorize=False) -> str:
+    session.rollback()
+    job = _lock_owned(session, settings, job_id, token)
+    connection = session.get(GarminConnection, job.connection_id) if job.connection_id else None
+    if connection is not None and reauthorize:
+        connection.status = "reauthorization_required"
+    _write_failure(session, job, connection, message, code)
+    session.commit()
+    return "failed"
+
+
+def _write_failure(session, job, connection, message, code) -> None:
+    """Mark the job failed and queue activity.sync.failed. Caller commits."""
     job.status = "failed"
     job.finished_at = utc_now()
     job.locked_until = None
+    job.lease_token = None
     job.error_summary = message[:500]
     if connection is not None:
         connection.last_error = message[:500]
-        if connection.status == "connected" and code not in ("invalid_credentials",):
+        if connection.status == "connected":
             connection.status = "error"
     events.add_event(
         session,
@@ -351,6 +490,4 @@ def _fail(session, job, connection, message, code) -> str:
         payload=events.sync_payload(job, error_code=code, error_summary=message[:500]),
         correlation_id=job.correlation_id,
     )
-    session.commit()
     logger.warning("Sync job %s failed (%s)", job.id, code)
-    return "failed"

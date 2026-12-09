@@ -93,5 +93,6 @@ def sync_payload(job: SyncJob, **extra: Any) -> dict[str, Any]:
         "imported": job.imported_count,
         "updated": job.updated_count,
         "skipped": job.skipped_count,
+        "deleted": job.deleted_count,
         **extra,
     }

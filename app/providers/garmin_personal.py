@@ -167,7 +167,11 @@ class GarminPersonalApiProvider:
             yield from (item for item in data if isinstance(item, dict))
             if len(data) < self._page_size:
                 return
-        logger.warning("Stopped after %d pages of Garmin activities", MAX_PAGES)
+        # Never end "successfully" with a partial result: a complete fetch is what allows
+        # activities missing from it to be treated as deleted.
+        raise ProviderResponseError(
+            f"Garmin returned more than {MAX_PAGES} pages of activities for one range."
+        )
 
     def get_activity(self, credentials: Credentials, external_id: str) -> RawActivity | None:
         if not external_id.isdigit():

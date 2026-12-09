@@ -28,6 +28,7 @@ from app.db.models import GarminConnection, OutboxEvent, RunningActivity, SyncJo
 from app.domain.normalization import NormalizedActivity
 from app.main import create_app
 from app.messaging.publisher import publish_pending
+from app.providers.demo import DemoGarminProvider
 from app.services import activities as activity_service
 from app.services import sync
 from runcloud_auth.testing import TestIdentityProvider
@@ -783,3 +784,207 @@ def test_worker_loop_runs_jobs_and_publishes_their_events(
     types = {dict(m["headers"])["event_type"].decode() for m in producer.sent}
     assert types == {"activity.imported", "activity.sync.completed"}
     assert {e.status for e in outbox(app)} == {"published"}
+
+
+# ------------------------------------------------------------------------------- source deletions
+def connect_garmin_and_sync(api: TestClient, app: FastAPI, headers: dict[str, str]) -> None:
+    response = api.post(
+        "/v1/connection", json={"provider": "garmin_personal", "api_key": KEY}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    assert run_worker(app) == ["completed"]
+
+
+def test_activity_deleted_in_garmin_is_removed_with_an_event(
+    api: TestClient, app: FastAPI, as_user: Headers, garmin: StubGarmin
+) -> None:
+    headers = as_user()
+    connect_garmin_and_sync(api, app, headers)
+    removed = next(
+        a["id"]
+        for a in api.get("/v1/activities", headers=headers).json()["items"]
+        if a["external_id"] == "1001"
+    )
+    garmin.activities = [a for a in garmin.activities if a["activityId"] != 1001]
+
+    job_id = api.post("/v1/sync", headers=headers).json()["job"]["id"]
+    run_worker(app)
+
+    job = api.get(f"/v1/sync/{job_id}", headers=headers).json()
+    assert job["deleted_count"] == 1
+    remaining = api.get("/v1/activities", headers=headers).json()["items"]
+    assert [a["external_id"] for a in remaining] == ["1002"]
+    (deleted,) = outbox(app, "activity.deleted")
+    assert deleted.envelope["aggregate_id"] == removed
+    assert deleted.envelope["payload"]["reason"] == "removed_at_source"
+    completed = outbox(app, "activity.sync.completed")[-1]
+    assert completed.envelope["payload"]["deleted"] == 1
+
+
+def test_empty_answer_from_the_source_deletes_nothing(
+    api: TestClient, app: FastAPI, as_user: Headers, garmin: StubGarmin
+) -> None:
+    headers = as_user()
+    connect_garmin_and_sync(api, app, headers)
+    garmin.activities = []
+
+    job_id = api.post("/v1/sync", headers=headers).json()["job"]["id"]
+    run_worker(app)
+
+    assert api.get(f"/v1/sync/{job_id}", headers=headers).json()["deleted_count"] == 0
+    assert api.get("/v1/activities", headers=headers).json()["total"] == 2
+
+
+def test_manual_and_other_source_activities_are_never_reconciled(
+    api: TestClient, app: FastAPI, as_user: Headers, garmin: StubGarmin
+) -> None:
+    headers = as_user()
+    manual(api, headers)
+    connect_garmin_and_sync(api, app, headers)
+    garmin.activities = garmin.activities[1:]  # 1001 gone in Garmin, 1002 and cycling stay
+
+    api.post("/v1/sync", headers=headers)
+    run_worker(app)
+
+    sources = sorted(
+        a["source"] for a in api.get("/v1/activities", headers=headers).json()["items"]
+    )
+    assert sources == ["garmin", "manual"]
+
+
+# ------------------------------------------------------------------------------- job ownership
+class HookedDemo(DemoGarminProvider):
+    """Demo provider that runs `hook` once, while the worker is in the middle of fetching."""
+
+    def __init__(self, hook: Callable[[], None]) -> None:
+        super().__init__()
+        self.hook = hook
+
+    def fetch_activities(self, credentials, start, end):
+        iterator = super().fetch_activities(credentials, start, end)
+        first = next(iterator, None)
+        self.hook()
+        if first is not None:
+            yield first
+        yield from iterator
+
+
+def take_over(app: FastAPI) -> None:
+    """Another worker: the lease expires, the job is recovered and claimed again."""
+    with app.state.session_factory() as other:
+        other.execute(update(SyncJob).values(locked_until=datetime.now(UTC) - timedelta(seconds=1)))
+        other.commit()
+        sync.recover_expired(other, app.state.settings)
+        other.execute(update(SyncJob).values(next_attempt_at=func.now()))
+        other.commit()
+        assert sync.claim_next(other, app.state.settings) is not None
+
+
+def test_slow_worker_whose_job_was_taken_over_writes_nothing(
+    api: TestClient, app: FastAPI, as_user: Headers
+) -> None:
+    headers = as_user()
+    job_id = connect_demo(api, headers)["active_job_id"]
+    app.state.providers = {**app.state.providers, "demo": HookedDemo(lambda: take_over(app))}
+
+    with app.state.session_factory() as session:
+        claimed = sync.claim_next(session, app.state.settings)
+        status = sync.run_job(
+            session, app.state.settings, claimed, app.state.providers, app.state.cipher
+        )
+
+    assert status == "lost"
+    assert api.get("/v1/activities", headers=headers).json()["total"] == 0
+    job = api.get(f"/v1/sync/{job_id}", headers=headers).json()
+    assert (job["status"], job["retry_count"]) == ("running", 1)  # now owned by the other worker
+
+    # The new owner finishes the job normally.
+    app.state.providers = {**app.state.providers, "demo": DemoGarminProvider()}
+    with app.state.session_factory() as session:
+        assert (
+            sync.run_job(
+                session, app.state.settings, claimed, app.state.providers, app.state.cipher
+            )
+            == "completed"
+        )
+    assert api.get("/v1/activities", headers=headers).json()["total"] > 0
+
+
+def test_disconnect_during_a_running_sync_stops_it(
+    api: TestClient, app: FastAPI, as_user: Headers
+) -> None:
+    headers = as_user()
+    job_id = connect_demo(api, headers)["active_job_id"]
+
+    def disconnect() -> None:
+        assert api.delete("/v1/connection", headers=headers).status_code == 204
+
+    app.state.providers = {**app.state.providers, "demo": HookedDemo(disconnect)}
+
+    assert run_worker(app) == ["lost"]
+    assert api.get("/v1/activities", headers=headers).json()["total"] == 0
+    job = api.get(f"/v1/sync/{job_id}", headers=headers).json()
+    assert job["status"] == "failed"
+    assert "disconnected" in job["error_summary"]
+    assert outbox(app, "activity.sync.completed") == []
+
+
+def test_lease_is_renewed_while_a_slow_fetch_runs(
+    api: TestClient, app: FastAPI, as_user: Headers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = as_user()
+    connect_demo(api, headers)
+    ticks = iter(range(0, 10_000_000, 1000))  # every clock reading is 1000 s later
+    monkeypatch.setattr(sync.time, "monotonic", lambda: next(ticks))
+    leases: list[datetime] = []
+
+    def record_lease() -> None:
+        with app.state.session_factory() as other:
+            leases.append(other.scalars(select(SyncJob.locked_until)).one())
+
+    class SlowDemo(DemoGarminProvider):
+        def fetch_activities(self, credentials, start, end):
+            for item in list(super().fetch_activities(credentials, start, end))[:3]:
+                record_lease()
+                yield item
+
+    app.state.providers = {**app.state.providers, "demo": SlowDemo()}
+
+    assert run_worker(app) == ["completed"]
+    assert len(leases) == 3
+    assert leases[0] < leases[1] < leases[2]
+
+
+# ------------------------------------------------------------------------------- outbox ordering
+def test_a_retried_event_is_not_overtaken_by_later_events_of_the_same_user(
+    api: TestClient, app: FastAPI, as_user: Headers
+) -> None:
+    alice, bob = as_user(), as_user()
+    first = manual(api, alice).json()["id"]
+    first_event = str(outbox(app)[0].id)
+    factory = app.state.session_factory
+    assert publish_pending(factory, FakeProducer({first_event}), "t", 100) == (0, 1)
+
+    second = manual(api, alice).json()["id"]
+    bob_activity = manual(api, bob).json()["id"]
+    producer = FakeProducer()
+    assert publish_pending(factory, producer, "t", 100) == (1, 0)
+    assert [json.loads(m["value"])["aggregate_id"] for m in producer.sent] == [bob_activity]
+
+    with factory() as session:
+        session.execute(update(OutboxEvent).values(next_attempt_at=func.now()))
+        session.commit()
+    producer = FakeProducer()
+    assert publish_pending(factory, producer, "t", 100) == (2, 0)
+    assert [json.loads(m["value"])["aggregate_id"] for m in producer.sent] == [first, second]
+
+
+def test_only_one_publisher_runs_at_a_time(api: TestClient, app: FastAPI, as_user: Headers) -> None:
+    from app.messaging.publisher import OUTBOX_LOCK_KEY
+
+    manual(api, as_user())
+    with app.state.session_factory() as holder:
+        holder.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": OUTBOX_LOCK_KEY})
+        assert publish_pending(app.state.session_factory, FakeProducer(), "t", 100) == (0, 0)
+        holder.rollback()
+    assert publish_pending(app.state.session_factory, FakeProducer(), "t", 100) == (1, 0)

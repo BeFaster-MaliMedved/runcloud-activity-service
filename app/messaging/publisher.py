@@ -2,6 +2,12 @@
 
 Delivery is at least once: if the process dies between the broker ack and the commit, the event
 is sent again. Consumers deduplicate on `event_id`.
+
+Ordering per user: rows are published in insertion order (`sequence`). While an earlier event of
+a user waits for a retry, that user's later events are held back, so a retried event is never
+overtaken across batches. Only one publisher runs at a time (PostgreSQL advisory lock), so
+several worker replicas cannot interleave. Within one batch, in-order delivery per partition is
+the idempotent producer's guarantee.
 """
 
 from __future__ import annotations
@@ -12,13 +18,15 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import and_, exists, select, text
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from app.db.models import OutboxEvent
 
 logger = logging.getLogger(__name__)
 MAX_BACKOFF_SECONDS = 300
+# Arbitrary constant identifying the activity outbox publisher's advisory lock.
+OUTBOX_LOCK_KEY = 7_302_011
 
 
 class EventProducer(Protocol):
@@ -60,12 +68,25 @@ def publish_pending(
 ) -> tuple[int, int]:
     """Publish one batch. Returns (published, failed)."""
     with session_factory() as session:
+        locked = session.execute(
+            text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": OUTBOX_LOCK_KEY}
+        ).scalar()
+        if not locked:
+            return 0, 0  # another publisher is running
+        now = datetime.now(UTC)
+        earlier = aliased(OutboxEvent)
+        held_back = exists().where(
+            and_(
+                earlier.user_key == OutboxEvent.user_key,
+                earlier.status == "pending",
+                earlier.next_attempt_at > now,
+                earlier.sequence < OutboxEvent.sequence,
+            )
+        )
         rows = session.scalars(
             select(OutboxEvent)
-            .where(
-                OutboxEvent.status == "pending", OutboxEvent.next_attempt_at <= datetime.now(UTC)
-            )
-            .order_by(OutboxEvent.created_at, OutboxEvent.id)
+            .where(OutboxEvent.status == "pending", OutboxEvent.next_attempt_at <= now, ~held_back)
+            .order_by(OutboxEvent.sequence)
             .limit(batch_size)
             .with_for_update(skip_locked=True)
         ).all()
@@ -97,13 +118,17 @@ def publish_pending(
 
         now = datetime.now(UTC)
         published = failed = 0
+        failed_users: set[str] = set()
         for row in rows:
             key = str(row.id)
             if key in outcome and outcome[key] is None:
+                if row.user_key in failed_users:
+                    logger.warning("Outbox: event %s delivered after an earlier failure", key)
                 row.status = "published"
                 row.published_at = now
                 published += 1
             else:
+                failed_users.add(row.user_key)
                 row.attempts += 1
                 row.last_error = (outcome.get(key) or "no broker acknowledgement")[:1000]
                 row.next_attempt_at = now + timedelta(

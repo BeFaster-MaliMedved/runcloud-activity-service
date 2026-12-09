@@ -155,6 +155,7 @@ class SyncJob(BaseModel):
     imported_count: int
     updated_count: int
     skipped_count: int
+    deleted_count: int
     error_summary: str | None
     retry_count: int
     next_attempt_at: datetime | None
