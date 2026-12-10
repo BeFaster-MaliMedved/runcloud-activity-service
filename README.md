@@ -7,8 +7,8 @@ Garmin account connections, activity synchronization, imported and manual runnin
 > key, encrypted at rest) and a demo/mock adapter; durable synchronization jobs run by a worker
 > process (retries, backoff, crash recovery); normalization and deduplication; manual activities;
 > `activity.*` events to Kafka via a transactional outbox. The Garmin adapter is tested against a
-> stub of Garmin's **documented** API; it has **not yet been verified against the live API** (opt-in
-> test below).
+> stub of Garmin's **documented** API, and was **verified against the live API** on 2026-12-10
+> with the opt-in test below (41 runs fetched, 40 normalized, 1 skipped as implausible).
 
 ## Tech
 

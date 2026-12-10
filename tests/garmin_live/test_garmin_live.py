@@ -7,8 +7,9 @@ Skipped unless both are set in the environment (never in CI, never committed):
 
 Run: RUNCLOUD_GARMIN_LIVE_TESTS=1 GARMIN_PERSONAL_API_KEY=... uv run pytest -m garmin_live -s
 
-It exchanges the key for an access token, reads the activity types and searches the last 30 days
-of running activities, then normalizes them. Nothing is written to Garmin or stored anywhere.
+It exchanges the key for an access token, reads the activity types and searches the last
+GARMIN_LIVE_DAYS (default 30, max 366) days of running activities, then normalizes them.
+Nothing is written to Garmin or stored anywhere.
 Output contains counts only: no activity data, key or token is printed.
 """
 
@@ -42,13 +43,21 @@ def test_real_personal_api_key_lists_and_normalizes_recent_runs() -> None:
         provider.validate_connection(credentials)
         running_keys = provider.running_type_keys(credentials)
         today = datetime.now(UTC).date()
-        raw = list(provider.fetch_activities(credentials, today - timedelta(days=30), today))
+        days = min(int(os.environ.get("GARMIN_LIVE_DAYS", "30")), 366)
+        raw = list(provider.fetch_activities(credentials, today - timedelta(days=days), today))
 
     normalized = [normalize_garmin_activity(item, running_keys) for item in raw]
     kept = [n for n in normalized if isinstance(n, NormalizedActivity)]
     print(
-        f"\nGarmin live: {len(running_keys)} running type keys, {len(raw)} activities fetched, "
+        f"\nGarmin live ({days} days): {len(running_keys)} running type keys, "
+        f"{len(raw)} activities fetched, "
         f"{len(kept)} normalized, {len(raw) - len(kept)} skipped"
     )
     assert "running" in running_keys
+    reasons: dict[str, int] = {}
+    for n in normalized:
+        if not isinstance(n, NormalizedActivity):
+            reasons[n.reason] = reasons.get(n.reason, 0) + 1
+    if reasons:
+        print(f"Skipped by reason: {reasons}")
     assert all(n.distance_m > 0 for n in kept)
