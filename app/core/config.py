@@ -7,7 +7,7 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVICE_NAME = "activity-service"
@@ -54,6 +54,18 @@ class Settings(BaseSettings):
     # Shared secret for internal (service-to-service) endpoints such as the scheduled-sync
     # trigger. Never routed through Kong.
     internal_service_token: str = Field(min_length=32)
+
+    # gRPC API for other services (runcloud.activity.v1.ActivityService, Milestone 6). Served by
+    # the API process next to REST; never routed through Kong.
+    grpc_enabled: bool = True
+    grpc_port: int = Field(default=50051, ge=1, le=65535)
+    grpc_max_workers: int = Field(default=8, ge=1, le=64)
+    # Callers: "<service name>=<secret>" pairs, comma-separated (each secret >= 32 characters).
+    grpc_client_tokens: SecretStr | None = None
+    # Service grants: "<service name>=<grant>[|<grant>]" (read_any_user: read any user's
+    # normalized activities for analytics recovery, with an x-purpose). Without a grant a caller
+    # needs the user's own access token.
+    grpc_client_grants: str = ""
 
     # Kafka (used by the worker's outbox publisher).
     kafka_bootstrap_servers: str = "localhost:9094"
@@ -106,6 +118,23 @@ class Settings(BaseSettings):
             raise ValueError("must not be empty")
         return value
 
+    @field_validator("grpc_client_tokens")
+    @classmethod
+    def _check_grpc_clients(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        for part in value.get_secret_value().split(","):
+            if not part.strip():
+                continue
+            name, sep, secret = part.strip().partition("=")
+            if not sep or not name.strip():
+                raise ValueError("use '<service name>=<secret>' pairs, comma-separated")
+            if len(secret.strip()) < 32:
+                raise ValueError(
+                    f"the secret for '{name.strip()}' must have at least 32 characters"
+                )
+        return value
+
     @field_validator("credentials_encryption_keys")
     @classmethod
     def _check_encryption_keys(cls, value: str) -> str:
@@ -155,6 +184,21 @@ class Settings(BaseSettings):
     @property
     def enabled_providers(self) -> frozenset[str]:
         return frozenset(p.strip() for p in self.activity_providers.split(",") if p.strip())
+
+    @property
+    def grpc_clients(self) -> dict[str, str]:
+        """Caller name -> secret."""
+        raw = self.grpc_client_tokens.get_secret_value() if self.grpc_client_tokens else ""
+        return dict(part.strip().split("=", 1) for part in raw.split(",") if part.strip())
+
+    @property
+    def grpc_grants(self) -> dict[str, frozenset[str]]:
+        grants: dict[str, frozenset[str]] = {}
+        for part in self.grpc_client_grants.split(","):
+            if part.strip():
+                name, _, values = part.strip().partition("=")
+                grants[name.strip()] = frozenset(v.strip() for v in values.split("|") if v.strip())
+        return grants
 
     @property
     def encryption_keys(self) -> list[str]:

@@ -5,6 +5,7 @@ Run with: uvicorn --factory app.main:create_app
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -21,6 +22,8 @@ from app.core.middleware import RequestIdMiddleware
 from app.core.security import create_token_validator
 from app.db.session import create_db_engine, create_session_factory
 from app.providers import build_providers
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -41,9 +44,21 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        grpc_server = None
+        if settings.grpc_enabled and settings.grpc_clients:
+            # The gRPC API runs next to REST in this process (internal network only).
+            from app.rpc.server import create_server
+
+            grpc_server, port = create_server(
+                settings, app.state.session_factory, app.state.token_validator
+            )
+            grpc_server.start()
+            logger.info("gRPC ActivityService listening on port %d", port)
         try:
             yield
         finally:
+            if grpc_server is not None:
+                grpc_server.stop(grace=5).wait()
             engine.dispose()
             auth_http.close()
             garmin_http.close()

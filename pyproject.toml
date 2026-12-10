@@ -16,6 +16,8 @@ dependencies = [
     "httpx~=0.29.0",
     "confluent-kafka~=2.16.2",
     "cryptography~=51.0.1",
+    "grpcio~=1.86.0",
+    "protobuf~=7.37.0",
 ]
 
 [dependency-groups]
@@ -32,7 +34,7 @@ package = false
 line-length = 100
 target-version = "py312"
 # Synchronized copy, linted at its source (runcloud-infrastructure/auth).
-extend-exclude = ["runcloud_auth"]
+extend-exclude = ["runcloud_auth", "runcloud_proto"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]

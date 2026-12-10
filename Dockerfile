@@ -20,11 +20,13 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY alembic.ini docker-entrypoint.sh ./
 COPY alembic ./alembic
 COPY runcloud_auth ./runcloud_auth
+COPY runcloud_proto ./runcloud_proto
 COPY app ./app
 
 RUN useradd --system --uid 10001 --no-create-home runcloud
 USER 10001
 
-EXPOSE 8000
+# 8000: REST API. 50051: internal gRPC API (cluster network only, never routed by Kong).
+EXPOSE 8000 50051
 ENTRYPOINT ["./docker-entrypoint.sh"]
 CMD ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
