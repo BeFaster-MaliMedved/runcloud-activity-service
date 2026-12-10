@@ -699,7 +699,8 @@ class FakeProducer:
         self._pending: list[tuple[Any, Any]] = []
 
     def produce(self, topic, value, key, headers, on_delivery) -> None:
-        message = _Message(headers)
+        # Like librdkafka: a delivery report does not carry the message headers.
+        message = _Message(None)
         event_id = dict(headers)["event_id"].decode()
         error = "broker unavailable" if event_id in self.fail else None
         if error is None:
@@ -714,10 +715,10 @@ class FakeProducer:
 
 
 class _Message:
-    def __init__(self, headers: list[tuple[str, bytes]]) -> None:
+    def __init__(self, headers: list[tuple[str, bytes]] | None) -> None:
         self._headers = headers
 
-    def headers(self) -> list[tuple[str, bytes]]:
+    def headers(self) -> list[tuple[str, bytes]] | None:
         return self._headers
 
 
